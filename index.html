@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#8fd3e8">
+  <meta name="description" content="JELLY X2 — bir xil jelly'larni birlashtiring va rekord o'rnating!">
+  <title>JELLY X2</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@700;900&family=Orbitron:wght@600;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- Fon: osmon, dengiz, qumli plyaj -->
+  <div class="bg" aria-hidden="true">
+    <div class="sun"></div>
+    <div class="cloud c1"></div>
+    <div class="cloud c2"></div>
+    <div class="sea"></div>
+    <div class="wave w1"></div>
+    <div class="wave w2"></div>
+    <div class="sand"></div>
+  </div>
+
+  <main id="app">
+
+    <!-- Yuqori panel: balans, level, coin, menyu -->
+    <header class="hud">
+      <div class="score-box">
+        <div id="score" class="score">0</div>
+        <div id="gain" class="gain"></div>
+        <div class="best-line">Rekord: <span id="best">0</span></div>
+      </div>
+
+      <div class="pills">
+        <div class="pill level-pill">
+          <span id="level">Level 1</span>
+          <div class="level-bar"><i id="levelBar"></i></div>
+        </div>
+        <div class="pill coin-pill" id="coinPill">
+          <i class="coin-icon"></i>
+          <span id="coins">0</span>
+        </div>
+      </div>
+
+      <button id="menuBtn" class="round-btn" aria-label="Menyu">
+        <svg viewBox="0 0 24 24" width="26" height="26"><path d="M4 7h16M4 12h16M4 17h16" stroke="#fff" stroke-width="3" stroke-linecap="round" fill="none"/></svg>
+      </button>
+    </header>
+
+    <!-- O'yin maydoni -->
+    <section id="board" class="board-area">
+      <div class="jar" id="jar">
+        <canvas id="game"></canvas>
+        <div class="hint" id="hint"></div>
+      </div>
+    </section>
+
+    <!-- Bonus tugmalari -->
+    <footer class="bonuses">
+      <div class="bonus-wrap">
+        <button class="bonus" id="bHammer" aria-label="Bolg'a: jelly'ni yo'q qilish">
+          <svg viewBox="0 0 64 64"><g transform="rotate(38 32 32)"><rect x="28" y="22" width="9" height="40" rx="4.5" fill="#e8943a"/><rect x="29.5" y="24" width="3" height="34" rx="1.5" fill="#f6b86b" opacity=".7"/><rect x="10" y="6" width="44" height="22" rx="8" fill="#2f7be0"/><rect x="14" y="9" width="36" height="6" rx="3" fill="#7bb8ff" opacity=".85"/></g></svg>
+        </button>
+        <div class="cost"><i class="coin-icon sm"></i><span>75</span></div>
+      </div>
+
+      <div class="bonus-wrap">
+        <button class="bonus" id="bMagic" aria-label="Sehr: eng kichik jelly'larni 2x qilish">
+          <svg viewBox="0 0 64 64"><circle cx="21" cy="42" r="13" fill="#e5445a"/><circle cx="43" cy="42" r="13" fill="#d93a52"/><circle cx="32" cy="28" r="13" fill="#f0586c"/><ellipse cx="27" cy="23" rx="4" ry="2.6" fill="#fff" opacity=".55"/><ellipse cx="16" cy="37" rx="3.4" ry="2.2" fill="#fff" opacity=".5"/><ellipse cx="38" cy="37" rx="3.4" ry="2.2" fill="#fff" opacity=".45"/><path d="M52 4l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" fill="#ffd34d"/><path d="M11 8l2 4.5 4.5 2-4.5 2-2 4.5-2-4.5-4.5-2 4.5-2z" fill="#ffe27a"/></svg>
+        </button>
+        <div class="cost"><i class="coin-icon sm"></i><span>100</span></div>
+      </div>
+
+      <div class="bonus-wrap">
+        <button class="bonus" id="bShake" aria-label="Chayqatish: jelly'larni aralashtirish">
+          <svg viewBox="0 0 64 64"><rect x="17" y="12" width="30" height="7" rx="3.5" fill="#0f6b73"/><path d="M19 19h26v27a10 10 0 0 1-10 10H29a10 10 0 0 1-10-10z" fill="#1aa5ad"/><path d="M23 25h5v20h-5z" fill="#fff" opacity=".28"/><path d="M7 36a25 25 0 0 1 8-19" stroke="#f3b83a" stroke-width="4.5" fill="none" stroke-linecap="round"/><path d="M57 28a25 25 0 0 1-8 19" stroke="#f3b83a" stroke-width="4.5" fill="none" stroke-linecap="round"/><path d="M10 12l-3 10 10-2z" fill="#f3b83a"/><path d="M54 52l3-10-10 2z" fill="#f3b83a"/></svg>
+        </button>
+        <div class="cost"><i class="coin-icon sm"></i><span>50</span></div>
+      </div>
+    </footer>
+
+    <div id="toast" class="toast"></div>
+
+    <!-- Pauza oynasi -->
+    <div class="modal" id="pauseModal">
+      <div class="card">
+        <h2>Pauza</h2>
+        <button id="resumeBtn" class="btn primary">Davom etish</button>
+        <button id="restartBtn" class="btn">Qayta boshlash</button>
+        <button id="soundBtn" class="btn">Ovoz: yoqilgan</button>
+        <p class="tip">Boshqaruv: sichqoncha/barmoq bilan surib, qo'yib yuboring. Klaviatura: ← → va Space, P — pauza.</p>
+      </div>
+    </div>
+
+    <!-- Game Over oynasi -->
+    <div class="modal" id="overModal">
+      <div class="card">
+        <h2>O'yin tugadi</h2>
+        <div class="result">
+          <span>Natija</span>
+          <b id="goScore">0</b>
+        </div>
+        <div class="result small">
+          <span>Rekord</span>
+          <b id="goBest">0</b>
+        </div>
+        <div id="newRecord" class="badge">🏆 Yangi rekord!</div>
+        <button id="reviveBtn" class="btn gold">Davom etish <i class="coin-icon sm"></i> 100</button>
+        <button id="againBtn" class="btn primary">Qayta o'ynash</button>
+      </div>
+    </div>
+
+  </main>
+
+  <script src="game.js"></script>
+</body>
+</html>
