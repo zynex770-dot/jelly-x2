@@ -1,888 +1,1103 @@
-/* ==========================================================
-   JELLY X2 — o'yin mantiqi
-   Fizika: o'zimizning yengil dumaloq-jism dvigateli (backend yo'q)
-   ========================================================== */
+/* =========================================================
+   JELLY X2 — game.js (v2: to'liq holatni saqlash va tiklash)
+   ========================================================= */
 (() => {
   'use strict';
 
   /* ---------- Konstantalar ---------- */
-  const W = 360, H = 480;            // mantiqiy o'yin maydoni o'lchami
-  const DANGER_Y = 112;              // xavf chizig'i
-  const SPAWN_Y = 62;                // jelly paydo bo'ladigan balandlik
-  const GRAVITY = 1500;
-  const MAX_TIER = 40;
-  const OVER_TIME = 2.0;             // chiziq tepasida shuncha sekund tursa — Game Over
-  const COST = { hammer: 75, magic: 100, shake: 50, revive: 100 };
-  const START_COINS = 150;
-  const STORE_KEY = 'jellyx2_save_v1';
+  const COLS = 5;
+  const ROWS = 6;
+  const CELLS = COLS * ROWS;
+  const MAX_LEVEL = 1000;
+  const SAVE_KEY = 'jellyx2.save.v1';
+  const SWAP_COST = 5;
+  const BOMB_COST = 15;
+  const PAGE_SIZE = 50;
+  const CHAIN_DELAY = 190;
+  const AUTOSAVE_EVERY = 5; // soniya
+  const HUES = [196, 140, 48, 20, 350, 320, 282, 252, 222, 170, 90, 32];
 
-  const $ = (id) => document.getElementById(id);
-  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-  const rand = (a, b) => a + Math.random() * (b - a);
+  /* ---------- Yordamchi funksiyalar ---------- */
+  const $ = (sel) => document.querySelector(sel);
+  const rand = (n) => Math.floor(Math.random() * n);
 
-  /* ---------- Saqlash (LocalStorage) ---------- */
-  function loadSave() {
-    try {
-      const d = JSON.parse(localStorage.getItem(STORE_KEY));
-      if (d && typeof d === 'object') return d;
-    } catch (e) { /* e'tiborsiz */ }
-    return {};
-  }
-  const saved = loadSave();
-
-  /* ---------- Holat ---------- */
-  let best = Number(saved.best) || 0;
-  let coins = Number.isFinite(saved.coins) ? saved.coins : START_COINS;
-  let state = 'playing';             // playing | paused | over
-  let score = 0, shown = 0, gainAcc = 0, gainTimer = 0;
-  let level = 1, bestAtStart = best, bestTier = 0;
-  let jellies = [], parts = [], rings = [], floats = [];
-  let cur = null, next = null, cooldown = 0;
-  let pointerX = W / 2, pointerDown = false, skipDrop = false;
-  let hammerMode = false;
-  let shake = 0, danger = 0, time = 0, uid = 0;
-  let pending = [];
-  let viewScale = 1;
-
-  function save() {
-    try {
-      localStorage.setItem(STORE_KEY, JSON.stringify({ best, coins, sound: Sound.on }));
-    } catch (e) { /* e'tiborsiz */ }
+  function clampInt(v, min, max, def) {
+    const n = Math.floor(Number(v));
+    if (!isFinite(n)) return def;
+    return Math.min(max, Math.max(min, n));
   }
 
-  /* ---------- Rang palitrasi ---------- */
-  const HSL = [
-    [155, 42, 62], [265, 42, 74], [203, 58, 62], [340, 70, 80], [48, 85, 70],
-    [15, 80, 72], [235, 32, 66], [180, 45, 52], [95, 50, 65], [30, 90, 68],
-    [305, 50, 68], [205, 55, 82], [45, 95, 62], [0, 70, 68]
-  ];
-  const PAL = HSL.map(([h, s, l]) => ({
-    light: `hsl(${h},${s}%,${Math.min(96, l + 14)}%)`,
-    base: `hsl(${h},${s}%,${l}%)`,
-    dark: `hsl(${h},${s}%,${Math.max(20, l - 16)}%)`
-  }));
+  // Level maqsadlari avtomatik hisoblanadi: 16, 32, 64, 128, ...
+  const levelBase = (l) => Math.pow(2, l - 1);
+  const levelTarget = (l) => 16 * levelBase(l);
 
-  /* ---------- Raqamlarni formatlash ---------- */
-  const SUF = ['', 'k', 'm', 'b', 't', 'q', 'Q', 's', 'S', 'o', 'n', 'd'];
-  function fmt(v) {                  // jelly ustidagi yozuv
-    if (v < 1000) return String(v);
-    let k = 0;
-    while (v >= 1000 && k < SUF.length - 1) { v /= 1000; k++; }
-    const t = v < 10 ? Math.round(v * 10) / 10 : Math.round(v);
-    return t + SUF[k];
-  }
-  function fmtScore(n) {             // balans uchun
-    n = Math.floor(n);
-    if (n < 1e6) return n.toLocaleString('en-US');
-    let v = n, k = 0;
-    while (v >= 1000 && k < SUF.length - 1) { v /= 1000; k++; }
-    const t = v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : String(Math.round(v));
-    const parts = t.includes('.') ? t.replace(/0+$/, '').replace(/\.$/, '') : t;
-    return parts + SUF[k];
+  // Qiymat shu levelning bazasiga nisbatan 2 ning darajasimi?
+  function validVal(v, base) {
+    if (typeof v !== 'number' || !isFinite(v) || v <= 0) return false;
+    const k = Math.log2(v / base);
+    return k >= -1e-9 && Math.abs(k - Math.round(k)) < 1e-9;
   }
 
-  /* ---------- Ovoz (WebAudio, tashqi fayl yo'q) ---------- */
-  const Sound = {
-    ctx: null,
-    on: saved.sound !== false,
-    last: {},
-    init() {
-      if (!this.ctx) {
-        try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { this.ctx = null; }
+  // Katta sonlarni qisqa ko'rinishga o'tkazish
+  function fmt(n) {
+    if (!isFinite(n)) return '∞';
+    if (n < 10000) return String(Math.round(n));
+    const units = [[1e15, 'Qa'], [1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']];
+    if (n < 1e18) {
+      for (const [u, s] of units) {
+        if (n >= u) {
+          const x = n / u;
+          let t = x >= 100 ? x.toFixed(0) : x.toFixed(1);
+          t = t.replace(/\.0$/, '');
+          return t + s;
+        }
       }
-      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
-    },
-    tone(f, d, type, v, slide, delay) {
-      if (!this.on || !this.ctx) return;
-      try {
-        const c = this.ctx, t = c.currentTime + (delay || 0);
-        const o = c.createOscillator(), g = c.createGain();
-        o.type = type || 'sine';
-        o.frequency.setValueAtTime(f, t);
-        if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + d);
-        g.gain.setValueAtTime(v || 0.15, t);
-        g.gain.exponentialRampToValueAtTime(0.0001, t + d);
-        o.connect(g); g.connect(c.destination);
-        o.start(t); o.stop(t + d + 0.03);
-      } catch (e) { /* e'tiborsiz */ }
-    },
-    throttled(key, ms) {
-      const n = performance.now();
-      if (this.last[key] && n - this.last[key] < ms) return true;
-      this.last[key] = n;
-      return false;
-    },
-    drop()  { this.tone(220, 0.12, 'sine', 0.18, -90); },
-    hit()   { if (!this.throttled('hit', 70)) this.tone(130, 0.08, 'sine', 0.1, -40); },
-    merge(t) {
-      const f = 320 + Math.min(t, 14) * 42;
-      this.tone(f, 0.2, 'triangle', 0.2, f * 0.6);
-      this.tone(f * 1.5, 0.22, 'sine', 0.1, 0, 0.06);
-    },
-    coin()  { this.tone(880, 0.1, 'square', 0.06); this.tone(1320, 0.14, 'square', 0.06, 0, 0.08); },
-    level() { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, 0.16, 'triangle', 0.16, 0, i * 0.09)); },
-    bonus() { this.tone(400, 0.25, 'sawtooth', 0.09, 600); this.tone(800, 0.2, 'sine', 0.1, 400, 0.1); },
-    smash() { this.tone(180, 0.2, 'sawtooth', 0.14, -120); this.tone(90, 0.25, 'square', 0.1, -40, 0.03); },
-    fail()  { this.tone(200, 0.16, 'square', 0.08, -60); },
-    over()  { [392, 330, 262, 196].forEach((f, i) => this.tone(f, 0.3, 'triangle', 0.18, -20, i * 0.18)); },
-    click() { this.tone(600, 0.05, 'sine', 0.08); }
-  };
-
-  /* ---------- Element havolalari ---------- */
-  const canvas = $('game'), ctx = canvas.getContext('2d');
-  const els = {
-    score: $('score'), gain: $('gain'), best: $('best'),
-    level: $('level'), levelBar: $('levelBar'), coins: $('coins'), coinPill: $('coinPill'),
-    hint: $('hint'), toast: $('toast'), jar: $('jar'),
-    bHammer: $('bHammer'), bMagic: $('bMagic'), bShake: $('bShake'),
-    pauseModal: $('pauseModal'), overModal: $('overModal'),
-    goScore: $('goScore'), goBest: $('goBest'), newRecord: $('newRecord'),
-    reviveBtn: $('reviveBtn'), soundBtn: $('soundBtn')
-  };
-  const cache = {};
-  function setText(key, el, txt) {
-    if (cache[key] !== txt) { cache[key] = txt; el.textContent = txt; }
+    }
+    return n.toExponential(1).replace('e+', 'e').replace('.0e', 'e');
   }
 
-  /* ---------- Jelly yaratish ---------- */
-  function radiusOf(tier) { return Math.min(64, 17 + 3.5 * (tier - 1)); }
+  function fmtTime(t) {
+    const m = Math.floor(t / 60);
+    const s = t % 60;
+    return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+  }
 
-  function makeJelly(tier, x, y) {
+  function neighbors(i) {
+    const r = Math.floor(i / COLS);
+    const c = i % COLS;
+    const list = [];
+    if (r > 0) list.push(i - COLS);
+    if (r < ROWS - 1) list.push(i + COLS);
+    if (c > 0) list.push(i - 1);
+    if (c < COLS - 1) list.push(i + 1);
+    return list;
+  }
+
+  /* ---------- Saqlash (localStorage) ---------- */
+  function defaultSave() {
     return {
-      id: ++uid, tier, r: radiusOf(tier), x, y, vx: 0, vy: 0,
-      rot: rand(0, Math.PI * 2),
-      sh: [rand(0.03, 0.07), rand(0.02, 0.055)],
-      ph: [rand(0, 6.28), rand(0, 6.28)],
-      age: 0, overT: 0, dead: false, mq: false,
-      sq: 0, sqT: 99, sqA: 0, popT: 99
+      unlocked: 1,   // ochilgan eng yuqori level
+      current: 1,    // oxirgi o'ynalayotgan level
+      coins: 0,
+      best: 0,       // rekord ball
+      sound: true,
+      merges: 0,
+      game: null     // joriy o'yin surati (maydon, ball, vaqt, yurish, jellylar)
     };
   }
 
-  function randTier() {
-    const maxT = Math.min(5, 3 + Math.floor(level / 6));
-    const weights = [0, 40, 30, 20, 10, 5];
-    let total = 0;
-    for (let t = 1; t <= maxT; t++) total += weights[t];
-    let r = Math.random() * total;
-    for (let t = 1; t <= maxT; t++) {
-      r -= weights[t];
-      if (r <= 0) return t;
-    }
-    return 1;
-  }
-
-  function newNext() {
-    next = makeJelly(randTier(), W - 28, 26);
-  }
-
-  function spawnCur() {
-    if (!next) newNext();
-    cur = next;
-    cur.y = SPAWN_Y;
-    cur.x = clamp(pointerX, cur.r, W - cur.r);
-    cur.popT = 0;
-    newNext();
-  }
-
-  /* ---------- Level tizimi ---------- */
-  function levelInfo(s) {
-    let L = 1, prev = 0, need = 500;
-    while (s >= need && L < 999) { L++; prev = need; need = Math.floor(need * 1.7); }
-    return { L, p: clamp((s - prev) / (need - prev), 0, 1) };
-  }
-
-  /* ---------- Coin va ball ---------- */
-  function addCoins(n) {
-    coins += n;
-    els.coinPill.classList.remove('bump');
-    void els.coinPill.offsetWidth;
-    els.coinPill.classList.add('bump');
-    save();
-  }
-  function spend(cost) {
-    if (coins < cost) {
-      toast('Coin yetarli emas');
-      Sound.fail();
-      return false;
-    }
-    coins -= cost;
-    save();
-    return true;
-  }
-  function addScore(v) {
-    score += v;
-    gainAcc += v;
-    gainTimer = 2.5;
-    if (score > best) best = score;
-    const info = levelInfo(score);
-    if (info.L > level) {
-      level = info.L;
-      addCoins(10);
-      toast('🎉 Level ' + level + '!  +10 coin');
-      Sound.level();
-    }
-  }
-
-  /* ---------- Effektlar ---------- */
-  function burst(x, y, color, n, speed) {
-    for (let i = 0; i < n; i++) {
-      const a = rand(0, Math.PI * 2), s = rand(0.35, 1) * speed;
-      parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 50, t: 0, life: rand(0.4, 0.9), r: rand(2, 5), color });
-    }
-  }
-  function ring(x, y, color, max) { rings.push({ x, y, t: 0, max, color }); }
-  function floatText(x, y, text, color) { floats.push({ x, y, text, color: color || '#fff', t: 0 }); }
-
-  function squish(j, nx, ny, speed) {
-    const amp = Math.min(0.16, speed / 3000);
-    const curAmp = j.sq * Math.exp(-j.sqT * 6);
-    if (amp > curAmp * 0.6) { j.sq = amp; j.sqT = 0; j.sqA = Math.atan2(ny, nx); }
-  }
-
-  /* ---------- Fizika ---------- */
-  function collide() {
-    const n = jellies.length;
-    for (let i = 0; i < n; i++) {
-      const a = jellies[i];
-      if (a.dead) continue;
-      for (let k = i + 1; k < n; k++) {
-        const b = jellies[k];
-        if (b.dead) continue;
-        const dx = b.x - a.x, dy = b.y - a.y, minD = a.r + b.r;
-        if (Math.abs(dx) >= minD || Math.abs(dy) >= minD) continue;
-        const d2 = dx * dx + dy * dy;
-        if (d2 >= minD * minD) continue;
-
-        let d = Math.sqrt(d2), nx, ny;
-        if (d < 1e-4) { nx = 0; ny = -1; d = 0; } else { nx = dx / d; ny = dy / d; }
-
-        if (a.tier === b.tier && a.tier < MAX_TIER) {
-          if (!a.mq && !b.mq) { a.mq = b.mq = true; pending.push(a, b); }
-          continue;            // birlashadigan juftlik itarilmaydi
-        }
-
-        const overlap = minD - d;
-        const ma = a.r * a.r, mb = b.r * b.r, tot = ma + mb;
-        const ca = overlap * (mb / tot) * 0.9, cb = overlap * (ma / tot) * 0.9;
-        a.x -= nx * ca; a.y -= ny * ca;
-        b.x += nx * cb; b.y += ny * cb;
-
-        const rvx = b.vx - a.vx, rvy = b.vy - a.vy;
-        const vn = rvx * nx + rvy * ny;
-        if (vn < 0) {
-          const inv = 1 / ma + 1 / mb;
-          const jn = -(1 + 0.08) * vn / inv;
-          a.vx -= jn * nx / ma; a.vy -= jn * ny / ma;
-          b.vx += jn * nx / mb; b.vy += jn * ny / mb;
-          // ishqalanish
-          const tx = -ny, ty = nx;
-          const vt = rvx * tx + rvy * ty;
-          const lim = Math.abs(jn) * 0.3;
-          const jt = clamp(-vt * 0.15 / inv, -lim, lim);
-          a.vx -= jt * tx / ma; a.vy -= jt * ty / ma;
-          b.vx += jt * tx / mb; b.vy += jt * ty / mb;
-          const sp = -vn;
-          if (sp > 70) { squish(a, nx, ny, sp); squish(b, -nx, -ny, sp); }
-          if (sp > 320) Sound.hit();
+  function loadSave() {
+    const d = defaultSave();
+    try {
+      const raw = localStorage.getItem(SAVE_KEY);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p && typeof p === 'object') {
+          d.unlocked = clampInt(p.unlocked, 1, MAX_LEVEL, 1);
+          d.current = clampInt(p.current, 1, d.unlocked, d.unlocked);
+          d.coins = Math.max(0, Math.floor(Number(p.coins)) || 0);
+          d.best = Math.max(0, Number(p.best) || 0);
+          d.sound = p.sound !== false;
+          d.merges = Math.max(0, Math.floor(Number(p.merges)) || 0);
+          d.game = (p.game && typeof p.game === 'object') ? p.game : null;
         }
       }
+    } catch (e) { /* localStorage mavjud emas yoki buzilgan */ }
+    return d;
+  }
+
+  let save = loadSave();
+
+  // Joriy o'yinning to'liq surati (faqat o'yin davom etayotgan bo'lsa)
+  function snapshot() {
+    if (S.state !== 'play') return null;
+    return {
+      level: S.level,
+      grid: S.grid.slice(),
+      cur: S.cur,
+      next: S.next,
+      score: S.score,
+      time: S.time,
+      moves: S.moves
+    };
+  }
+
+  function persist() {
+    try {
+      save.game = snapshot();
+      localStorage.setItem(SAVE_KEY, JSON.stringify(save));
+    } catch (e) { /* e'tiborsiz */ }
+  }
+
+  /* ---------- O'yin holati ---------- */
+  const S = {
+    session: 0,
+    level: 1,
+    base: 1,
+    target: 16,
+    grid: new Array(CELLS).fill(0),
+    cur: 1,
+    next: 1,
+    score: 0,
+    time: 0,
+    moves: 0,
+    maxVal: 0,
+    bonus: 0,
+    state: 'idle', // idle | play | won | over
+    paused: false,
+    pending: false,
+    busy: false,
+    bomb: false
+  };
+
+  let drag = null;
+  let lvPage = 0;
+  let resetArmed = false;
+  let resetTimer = null;
+
+  /* ---------- DOM ---------- */
+  const boardEl = $('#board');
+  const trayCurEl = $('#trayCur');
+  const trayNextEl = $('#trayNext');
+  const toastEl = $('#toast');
+  const cellEls = [];
+
+  const hud = {
+    level: $('#hudLevel'),
+    target: $('#hudTarget'),
+    score: $('#hudScore'),
+    best: $('#hudBest'),
+    coins: $('#hudCoins'),
+    time: $('#hudTime'),
+    fill: $('#progressFill')
+  };
+
+  /* ---------- Ovoz ---------- */
+  let actx = null;
+
+  function beep(freq, dur, type, vol, when) {
+    if (!save.sound) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      actx = actx || new AC();
+      if (actx.state === 'suspended') actx.resume();
+      const t = actx.currentTime + (when || 0);
+      const o = actx.createOscillator();
+      const g = actx.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(vol || 0.08, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + (dur || 0.1));
+      o.connect(g);
+      g.connect(actx.destination);
+      o.start(t);
+      o.stop(t + (dur || 0.1) + 0.03);
+    } catch (e) { /* ovoz ishlamasa ham o'yin davom etadi */ }
+  }
+
+  function sfx(name, step) {
+    switch (name) {
+      case 'drop':
+        beep(300, 0.09, 'sine', 0.07);
+        break;
+      case 'merge':
+        beep(420 + Math.min(step || 0, 8) * 70, 0.14, 'triangle', 0.09);
+        break;
+      case 'error':
+        beep(130, 0.16, 'square', 0.05);
+        break;
+      case 'win':
+        [523, 659, 784, 1047].forEach((f, i) => beep(f, 0.22, 'triangle', 0.09, i * 0.12));
+        break;
+      case 'over':
+        [400, 320, 250, 180].forEach((f, i) => beep(f, 0.25, 'sawtooth', 0.05, i * 0.14));
+        break;
+      case 'bomb':
+        beep(160, 0.25, 'sawtooth', 0.08);
+        break;
+      default:
+        break;
     }
   }
 
-  function walls() {
-    for (const j of jellies) {
-      if (j.x < j.r) {
-        j.x = j.r;
-        if (j.vx < 0) { if (-j.vx > 90) squish(j, -1, 0, -j.vx); j.vx *= -0.15; }
-      } else if (j.x > W - j.r) {
-        j.x = W - j.r;
-        if (j.vx > 0) { if (j.vx > 90) squish(j, 1, 0, j.vx); j.vx *= -0.15; }
-      }
-      if (j.y > H - j.r) {
-        j.y = H - j.r;
-        if (j.vy > 0) {
-          if (j.vy > 180) squish(j, 0, 1, j.vy);
-          if (j.vy > 350) Sound.hit();
-          j.vy *= -0.12;
-          if (Math.abs(j.vy) < 25) j.vy = 0;
-        }
-        j.vx *= 0.998;
-      }
-    }
-  }
-
-  function physics(dt) {
-    const SUB = 4, h = dt / SUB;
-    for (let s = 0; s < SUB; s++) {
-      for (const j of jellies) {
-        j.vy += GRAVITY * h;
-        j.vx *= 0.9995; j.vy *= 0.9995;
-        const sp = Math.hypot(j.vx, j.vy);
-        if (sp > 1100) { j.vx *= 1100 / sp; j.vy *= 1100 / sp; }
-        j.x += j.vx * h;
-        j.y += j.vy * h;
-      }
-      for (let it = 0; it < 3; it++) { collide(); walls(); }
-    }
-    for (const j of jellies) {
-      const sp = Math.hypot(j.vx, j.vy);
-      if (sp < 8) { j.vx *= 0.8; j.vy *= 0.8; }
-      j.rot += (j.vx / j.r) * dt * 0.5;
-    }
-  }
-
-  /* ---------- Birlashtirish ---------- */
-  function processMerges() {
-    for (let i = 0; i < pending.length; i += 2) {
-      const a = pending[i], b = pending[i + 1];
-      a.mq = b.mq = false;
-      if (a.dead || b.dead || a.tier !== b.tier || a.tier >= MAX_TIER) continue;
-      mergePair(a, b);
-    }
-    pending = [];
-    if (jellies.some((j) => j.dead)) jellies = jellies.filter((j) => !j.dead);
-  }
-
-  function mergePair(a, b) {
-    const w1 = a.r * a.r, w2 = b.r * b.r, tot = w1 + w2;
-    const x = (a.x * w1 + b.x * w2) / tot, y = (a.y * w1 + b.y * w2) / tot;
-    const vx = (a.vx * w1 + b.vx * w2) / tot, vy = (a.vy * w1 + b.vy * w2) / tot;
-    a.dead = b.dead = true;
-
-    const t = a.tier + 1;
-    const n = makeJelly(t, x, y);
-    n.vx = vx * 0.5; n.vy = vy * 0.5;
-    n.age = Math.max(a.age, b.age);
-    n.popT = 0;
-    n.x = clamp(n.x, n.r, W - n.r);
-    n.y = Math.min(n.y, H - n.r);
-    jellies.push(n);
-
-    const val = Math.pow(2, t);
-    addScore(val);
-    const col = PAL[(t - 1) % PAL.length];
-    burst(x, y, col.base, 12 + Math.min(t, 10), 190);
-    burst(x, y, '#ffffff', 6, 140);
-    ring(x, y, col.light, n.r * 1.9);
-    floatText(x, y - n.r * 0.6, '+' + fmt(val), '#ffffff');
-    Sound.merge(t);
-    shake = Math.min(1, shake + 0.12 + t * 0.012);
-
-    if (t >= 3) addCoins(1);
-    if (t > bestTier) {
-      bestTier = t;
-      if (t >= 5) {
-        addCoins(t);
-        toast('✨ Yangi jelly: ' + fmt(val) + '  +' + t + ' coin');
-        Sound.coin();
-      }
-    }
-  }
-
-  /* ---------- O'yin tsikli ---------- */
-  function checkDanger(dt) {
-    let maxOver = 0;
-    for (const j of jellies) {
-      const settled = j.age > 1.0 && Math.hypot(j.vx, j.vy) < 45;
-      if (settled && j.y - j.r < DANGER_Y) j.overT += dt;
-      else j.overT = Math.max(0, j.overT - dt * 1.5);
-      if (j.overT > maxOver) maxOver = j.overT;
-    }
-    danger = maxOver / OVER_TIME;
-    if (maxOver >= OVER_TIME) gameOver();
-  }
-
-  function updateFx(dt) {
-    for (const p of parts) { p.t += dt; p.vy += 600 * dt; p.x += p.vx * dt; p.y += p.vy * dt; }
-    parts = parts.filter((p) => p.t < p.life);
-    for (const r of rings) r.t += dt;
-    rings = rings.filter((r) => r.t < 0.5);
-    for (const f of floats) { f.t += dt; f.y -= 28 * dt; }
-    floats = floats.filter((f) => f.t < 1.0);
-    shake = Math.max(0, shake - dt * 2.2);
-  }
-
-  function update(dt) {
-    time += dt;
-    if (cur) {
-      cur.popT += dt;
-      const tx = clamp(pointerX, cur.r, W - cur.r);
-      cur.x += (tx - cur.x) * Math.min(1, dt * 22);
-    } else {
-      cooldown -= dt;
-      if (cooldown <= 0) spawnCur();
-    }
-    physics(dt);
-    processMerges();
-    for (const j of jellies) { j.age += dt; j.popT += dt; j.sqT += dt; }
-    checkDanger(dt);
-    updateFx(dt);
-    if (gainTimer > 0) {
-      gainTimer -= dt;
-      if (gainTimer <= 0) gainAcc = 0;
-    }
-  }
-
-  /* ---------- Harakatlar ---------- */
-  function drop() {
-    if (!cur || state !== 'playing') return;
-    cur.x = clamp(pointerX, cur.r, W - cur.r);
-    cur.y = SPAWN_Y;
-    cur.vx = 0; cur.vy = 60;
-    cur.age = 0; cur.popT = 99;
-    jellies.push(cur);
-    cur = null;
-    cooldown = 0.5;
-    Sound.drop();
-  }
-
-  function gameOver() {
-    if (state !== 'playing') return;
-    state = 'over';
-    setHammer(false);
-    save();
-    els.goScore.textContent = fmtScore(score);
-    els.goBest.textContent = fmtScore(best);
-    els.newRecord.classList.toggle('show', score > 0 && score > bestAtStart);
-    els.reviveBtn.classList.toggle('poor', coins < COST.revive);
-    els.overModal.classList.add('show');
-    Sound.over();
-  }
-
-  function restart() {
-    jellies = []; parts = []; rings = []; floats = []; pending = [];
-    score = 0; shown = 0; gainAcc = 0; gainTimer = 0;
-    level = 1; bestTier = 0; bestAtStart = best;
-    danger = 0; shake = 0; cooldown = 0;
-    cur = null; next = null;
-    setHammer(false);
-    els.pauseModal.classList.remove('show');
-    els.overModal.classList.remove('show');
-    state = 'playing';
-    spawnCur();
-  }
-
-  function pause() {
-    if (state !== 'playing') return;
-    state = 'paused';
-    pointerDown = false;
-    els.pauseModal.classList.add('show');
-    save();
-  }
-  function resume() {
-    if (state !== 'paused') return;
-    state = 'playing';
-    els.pauseModal.classList.remove('show');
-  }
-
-  function revive() {
-    if (state !== 'over') return;
-    if (!spend(COST.revive)) return;
-    jellies = jellies.filter((j) => {
-      if (j.y - j.r < DANGER_Y + 24) {
-        burst(j.x, j.y, PAL[(j.tier - 1) % PAL.length].base, 10, 160);
-        return false;
-      }
-      j.overT = 0;
-      return true;
-    });
-    danger = 0;
-    state = 'playing';
-    els.overModal.classList.remove('show');
-    Sound.bonus();
-    toast('Davom etamiz!');
-  }
-
-  /* ---------- Bonuslar ---------- */
-  function setHammer(on) {
-    hammerMode = on;
-    els.bHammer.classList.toggle('active', on);
-    els.jar.classList.toggle('hammer', on);
-    els.hint.textContent = on ? "Yo'q qilish uchun jelly'ni bosing" : '';
-    els.hint.classList.toggle('show', on);
-  }
-
-  function onHammerButton() {
-    Sound.init(); Sound.click();
-    if (state !== 'playing') return;
-    if (hammerMode) { setHammer(false); return; }
-    if (coins < COST.hammer) { toast('Coin yetarli emas'); Sound.fail(); return; }
-    setHammer(true);
-  }
-
-  function useHammer(x, y) {
-    let target = null;
-    for (let i = jellies.length - 1; i >= 0; i--) {
-      const j = jellies[i];
-      if (Math.hypot(j.x - x, j.y - y) <= j.r + 4) { target = j; break; }
-    }
-    if (!target) { toast("Jelly ustiga bosing"); return; }
-    if (!spend(COST.hammer)) { setHammer(false); return; }
-    target.dead = true;
-    jellies = jellies.filter((j) => !j.dead);
-    const col = PAL[(target.tier - 1) % PAL.length];
-    burst(target.x, target.y, col.base, 22, 260);
-    burst(target.x, target.y, '#fff', 8, 200);
-    ring(target.x, target.y, col.light, target.r * 2);
-    shake = Math.min(1, shake + 0.4);
-    Sound.smash();
-    setHammer(false);
-  }
-
-  function useMagic() {
-    Sound.init(); Sound.click();
-    if (state !== 'playing') return;
-    if (!jellies.length) { toast("Maydon bo'sh"); return; }
-    if (!spend(COST.magic)) return;
-    let minT = Infinity;
-    for (const j of jellies) if (j.tier < minT) minT = j.tier;
-    for (const j of jellies) {
-      if (j.tier === minT && j.tier < MAX_TIER) {
-        j.tier++;
-        j.r = radiusOf(j.tier);
-        j.x = clamp(j.x, j.r, W - j.r);
-        j.y = Math.min(j.y, H - j.r);
-        j.popT = 0;
-        const col = PAL[(j.tier - 1) % PAL.length];
-        burst(j.x, j.y, col.light, 10, 160);
-        ring(j.x, j.y, col.light, j.r * 1.8);
-      }
-    }
-    Sound.bonus();
-    toast("Eng kichik jelly'lar 2× bo'ldi!");
-  }
-
-  function useShake() {
-    Sound.init(); Sound.click();
-    if (state !== 'playing') return;
-    if (!jellies.length) { toast("Maydon bo'sh"); return; }
-    if (!spend(COST.shake)) return;
-    for (const j of jellies) {
-      j.vy -= rand(380, 650);
-      j.vx += rand(-300, 300);
-      j.age = 0; j.overT = 0;
-    }
-    shake = 1;
-    Sound.bonus();
-    toast('Chayqatildi!');
+  function vibrate(ms) {
+    try {
+      if (save.sound && navigator.vibrate) navigator.vibrate(ms);
+    } catch (e) { /* e'tiborsiz */ }
   }
 
   /* ---------- Toast ---------- */
-  let toastTimer = 0;
+  let toastTimer = null;
   function toast(msg) {
-    els.toast.textContent = msg;
-    els.toast.classList.add('show');
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => els.toast.classList.remove('show'), 1700);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2100);
   }
 
-  /* ---------- Chizish ---------- */
-  function drawCrown(x, y, s) {
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.fillStyle = '#f6c945';
-    ctx.strokeStyle = 'rgba(150,100,0,.5)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(-s, s * 0.6); ctx.lineTo(-s, -s * 0.35); ctx.lineTo(-s * 0.5, s * 0.1);
-    ctx.lineTo(0, -s * 0.65); ctx.lineTo(s * 0.5, s * 0.1); ctx.lineTo(s, -s * 0.35);
-    ctx.lineTo(s, s * 0.6); ctx.closePath();
-    ctx.fill(); ctx.stroke();
-    ctx.restore();
+  /* ---------- Jelly yaratish va bo'yash ---------- */
+  function tierOf(v) {
+    return Math.max(0, Math.round(Math.log2(v / S.base)));
   }
 
-  function drawBlob(o, scale, alpha, crown) {
-    const col = PAL[(o.tier - 1) % PAL.length];
-    const r = o.r;
-    const pop = 1 - 0.3 * Math.exp(-o.popT * 8) * Math.cos(o.popT * 18);
-    const s = o.sqT < 2 ? o.sq * Math.exp(-o.sqT * 6) * Math.sin(o.sqT * 24) : 0;
-
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.translate(o.x, o.y);
-    ctx.scale(pop * scale, pop * scale);
-    ctx.rotate(o.sqA); ctx.scale(1 - s, 1 + s); ctx.rotate(-o.sqA);
-
-    // Tartibsiz yumshoq shakl
-    const N = 20, pts = [];
-    for (let k = 0; k < N; k++) {
-      const a = (k / N) * Math.PI * 2;
-      const rad = r * (1 + o.sh[0] * Math.cos(2 * a + o.ph[0]) + o.sh[1] * Math.cos(3 * a + o.ph[1]));
-      const ang = a + o.rot;
-      pts.push([Math.cos(ang) * rad, Math.sin(ang) * rad]);
-    }
-    ctx.beginPath();
-    const mx = (pts[N - 1][0] + pts[0][0]) / 2, my = (pts[N - 1][1] + pts[0][1]) / 2;
-    ctx.moveTo(mx, my);
-    for (let k = 0; k < N; k++) {
-      const p = pts[k], q = pts[(k + 1) % N];
-      ctx.quadraticCurveTo(p[0], p[1], (p[0] + q[0]) / 2, (p[1] + q[1]) / 2);
-    }
-    ctx.closePath();
-
-    const g = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r * 1.15);
-    g.addColorStop(0, col.light);
-    g.addColorStop(0.6, col.base);
-    g.addColorStop(1, col.dark);
-    ctx.fillStyle = g;
-    ctx.fill();
-
-    // Yaltiroq nur
-    ctx.save();
-    ctx.translate(-r * 0.3, -r * 0.4);
-    ctx.rotate(-0.6);
-    ctx.fillStyle = 'rgba(255,255,255,0.28)';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, r * 0.33, r * 0.16, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-
-    // Yozuv
-    const text = fmt(Math.pow(2, o.tier));
-    const fs = Math.min(r * 0.75, (r * 1.5) / (text.length * 0.68));
-    ctx.rotate(Math.sin(o.rot) * 0.3);
-    ctx.font = `800 ${fs}px Orbitron, 'Nunito', Arial, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = 'rgba(30,50,70,0.88)';
-    ctx.fillText(text, 0, crown ? r * 0.14 : 0);
-    if (crown) drawCrown(0, -r * 0.3, Math.max(6, r * 0.2));
-
-    ctx.restore();
+  function hueOf(v) {
+    return HUES[tierOf(v) % HUES.length];
   }
 
-  function drawDanger() {
-    ctx.save();
-    ctx.lineWidth = 2.5;
-    ctx.setLineDash([12, 10]);
-    if (danger > 0.05) {
-      const pulse = 0.55 + 0.45 * Math.sin(time * 12);
-      ctx.strokeStyle = `rgba(255,${Math.round(110 - danger * 60)},${Math.round(110 - danger * 60)},${0.6 + 0.4 * pulse})`;
-    } else {
-      ctx.strokeStyle = 'rgba(205,205,205,0.75)';
-    }
-    ctx.beginPath();
-    ctx.moveTo(6, DANGER_Y);
-    ctx.lineTo(W - 6, DANGER_Y);
-    ctx.stroke();
-    ctx.restore();
+  function createJelly(v) {
+    const j = document.createElement('div');
+    j.className = 'jelly';
+    j.style.setProperty('--wd', (-Math.random() * 3).toFixed(2) + 's');
+    const n = document.createElement('span');
+    n.className = 'num';
+    j.appendChild(n);
+    j._v = null;
+    j.addEventListener('animationend', (e) => {
+      if (e.animationName !== 'wobble') j.classList.remove('spawn', 'pop', 'shake');
+    });
+    paintJelly(j, v);
+    return j;
   }
 
-  function render() {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(viewScale, 0, 0, viewScale, 0, 0);
-    if (shake > 0) ctx.translate((Math.random() - 0.5) * shake * 7, (Math.random() - 0.5) * shake * 7);
+  function paintJelly(j, v) {
+    j._v = v;
+    const t = fmt(v);
+    j.style.setProperty('--h', String(hueOf(v)));
+    j.firstChild.textContent = t;
+    j.dataset.len = String(Math.min(t.length, 7));
+    j.dataset.tier = tierOf(v) >= 4 ? 'big' : 'normal';
+  }
 
-    drawDanger();
+  function playAnim(j, cls) {
+    j.classList.remove('spawn', 'pop', 'shake');
+    void j.offsetWidth; // reflow
+    j.classList.add(cls);
+  }
 
-    // Yo'naltiruvchi chiziq
-    if (cur && state === 'playing') {
-      ctx.save();
-      ctx.setLineDash([4, 9]);
-      ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(cur.x, cur.y + cur.r);
-      ctx.lineTo(cur.x, H);
-      ctx.stroke();
-      ctx.restore();
+  /* ---------- Render ---------- */
+  function buildBoard() {
+    boardEl.innerHTML = '';
+    cellEls.length = 0;
+    for (let i = 0; i < CELLS; i++) {
+      const c = document.createElement('div');
+      c.className = 'cell';
+      c.dataset.i = String(i);
+      boardEl.appendChild(c);
+      cellEls.push(c);
     }
+  }
 
-    // Toj — eng katta jelly'da
-    let crownJ = null;
-    for (const j of jellies) if (j.tier >= 4 && (!crownJ || j.tier > crownJ.tier)) crownJ = j;
-
-    for (const j of jellies) {
-      drawBlob(j, 1, 1, j === crownJ);
-      if (j.overT > 0.3) {
-        ctx.save();
-        ctx.strokeStyle = `rgba(255,90,90,${0.35 + 0.35 * Math.sin(time * 14)})`;
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.arc(j.x, j.y, j.r + 2, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
+  function renderBoard(fx) {
+    const pop = (fx && fx.pop) || [];
+    for (let i = 0; i < CELLS; i++) {
+      const cell = cellEls[i];
+      const v = S.grid[i];
+      let j = cell.querySelector('.jelly');
+      if (v) {
+        if (!j) {
+          j = createJelly(v);
+          cell.insertBefore(j, cell.firstChild);
+          playAnim(j, 'spawn');
+        } else if (j._v !== v) {
+          paintJelly(j, v);
+        }
+        if (pop.indexOf(i) !== -1) playAnim(j, 'pop');
+      } else if (j) {
+        cell.removeChild(j);
       }
     }
+  }
 
-    if (cur) drawBlob(cur, 1, 1, false);
+  function paintTray(box, v) {
+    let j = box.querySelector('.jelly');
+    if (!j) {
+      j = createJelly(v);
+      box.appendChild(j);
+    } else {
+      paintJelly(j, v);
+    }
+    playAnim(j, 'spawn');
+  }
 
-    // Keyingi jelly
-    if (next) {
-      ctx.save();
-      ctx.font = "800 10px Nunito, Arial, sans-serif";
-      ctx.fillStyle = 'rgba(255,255,255,0.55)';
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('KEYINGI', W - 52, 26);
-      ctx.restore();
-      drawBlob(next, 0.5, 0.95, false);
-    }
+  function renderTray() {
+    paintTray(trayCurEl, S.cur);
+    paintTray(trayNextEl, S.next);
+  }
 
-    // Halqalar
-    for (const r of rings) {
-      const k = r.t / 0.5;
-      ctx.save();
-      ctx.globalAlpha = 1 - k;
-      ctx.strokeStyle = r.color;
-      ctx.lineWidth = 4 * (1 - k) + 1;
-      ctx.beginPath();
-      ctx.arc(r.x, r.y, r.max * (0.35 + 0.65 * k), 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-    }
-    // Zarrachalar
-    for (const p of parts) {
-      const k = 1 - p.t / p.life;
-      ctx.globalAlpha = Math.max(0, k);
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r * (0.4 + 0.6 * k), 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-    // Uchuvchi yozuvlar
-    for (const f of floats) {
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, 1 - f.t);
-      ctx.font = "800 16px Orbitron, 'Nunito', Arial, sans-serif";
-      ctx.textAlign = 'center';
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = 'rgba(0,0,0,0.55)';
-      ctx.strokeText(f.text, f.x, f.y);
-      ctx.fillStyle = f.color;
-      ctx.fillText(f.text, f.x, f.y);
-      ctx.restore();
+  function renderTime() {
+    hud.time.textContent = fmtTime(S.time);
+  }
+
+  function renderHUD() {
+    hud.level.textContent = String(S.level);
+    hud.target.textContent = fmt(S.target);
+    hud.score.textContent = fmt(S.score);
+    hud.best.textContent = fmt(Math.max(save.best, S.score));
+    hud.coins.textContent = fmt(save.coins);
+    renderTime();
+
+    const maxV = Math.max.apply(null, S.grid);
+    const k = maxV > 0 ? Math.log2(maxV / S.base) : 0;
+    const pct = Math.min(100, Math.max(0, (k / 4) * 100));
+    hud.fill.style.width = pct.toFixed(1) + '%';
+
+    $('#btnSwap').classList.toggle('dim', save.coins < SWAP_COST);
+    $('#btnBomb').classList.toggle('dim', save.coins < BOMB_COST);
+    $('#btnBomb').classList.toggle('active', S.bomb);
+    $('#soundIcon').textContent = save.sound ? '🔊' : '🔇';
+  }
+
+  function renderAll() {
+    cellEls.forEach((c) => { c.innerHTML = ''; });
+    trayCurEl.innerHTML = '';
+    trayNextEl.innerHTML = '';
+    renderBoard();
+    renderTray();
+    renderHUD();
+  }
+
+  /* ---------- Effektlar ---------- */
+  function floatText(idx, text) {
+    const f = document.createElement('span');
+    f.className = 'float';
+    f.textContent = text;
+    cellEls[idx].appendChild(f);
+    setTimeout(() => f.remove(), 900);
+  }
+
+  function burst(idx, hue) {
+    const cell = cellEls[idx];
+    for (let i = 0; i < 8; i++) {
+      const p = document.createElement('i');
+      p.className = 'spark';
+      const a = (Math.PI * 2 * i) / 8 + Math.random() * 0.5;
+      const d = 28 + Math.random() * 26;
+      p.style.setProperty('--dx', (Math.cos(a) * d).toFixed(1) + 'px');
+      p.style.setProperty('--dy', (Math.sin(a) * d).toFixed(1) + 'px');
+      p.style.background = 'hsl(' + hue + ',95%,70%)';
+      cell.appendChild(p);
+      setTimeout(() => p.remove(), 650);
     }
   }
 
-  /* ---------- HUD yangilash ---------- */
-  let lastLevelScore = -1;
-  function updateHUD(dt) {
-    shown += (score - shown) * Math.min(1, dt * 9);
-    if (Math.abs(score - shown) < 0.5) shown = score;
-    setText('score', els.score, fmtScore(shown + 0.0001));
-    setText('gain', els.gain, gainAcc > 0 ? '+' + fmtScore(gainAcc) : '');
-    els.gain.style.opacity = String(clamp(gainTimer, 0, 1));
-    setText('best', els.best, fmtScore(best));
-    setText('level', els.level, 'Level ' + level);
-    if (lastLevelScore !== score) {
-      lastLevelScore = score;
-      els.levelBar.style.width = (levelInfo(score).p * 100).toFixed(1) + '%';
+  function confetti() {
+    const box = $('#confetti');
+    box.innerHTML = '';
+    for (let i = 0; i < 60; i++) {
+      const s = document.createElement('i');
+      s.style.left = (Math.random() * 100).toFixed(1) + '%';
+      s.style.background = 'hsl(' + Math.floor(Math.random() * 360) + ',90%,60%)';
+      s.style.animationDelay = (Math.random() * 0.6).toFixed(2) + 's';
+      s.style.animationDuration = (1.8 + Math.random() * 1.6).toFixed(2) + 's';
+      s.style.setProperty('--dx', (Math.random() * 160 - 80).toFixed(0) + 'px');
+      box.appendChild(s);
     }
-    setText('coins', els.coins, String(coins));
-    els.bHammer.classList.toggle('poor', coins < COST.hammer && !hammerMode);
-    els.bMagic.classList.toggle('poor', coins < COST.magic);
-    els.bShake.classList.toggle('poor', coins < COST.shake);
+    setTimeout(() => { box.innerHTML = ''; }, 4600);
   }
 
-  /* ---------- O'lchamni moslash ---------- */
-  function resize() {
-    const area = $('board');
-    const aw = area.clientWidth - 20, ah = area.clientHeight - 8;
-    const frame = 2 * (6 + 4);
-    const s = Math.max(0.3, Math.min((aw - frame) / W, (ah - frame) / H));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    const cssW = Math.floor(W * s), cssH = Math.floor(H * s);
-    canvas.style.width = cssW + 'px';
-    canvas.style.height = cssH + 'px';
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-    viewScale = (cssW / W) * dpr;
+  /* ---------- Spawn qoidalari ---------- */
+  function spawnValue() {
+    const w0 = Math.max(30, 56 - Math.floor(S.level / 12));
+    const w1 = 34;
+    const r = Math.random() * 100;
+    let k = 2;
+    if (r < w0) k = 0;
+    else if (r < w0 + w1) k = 1;
+    return S.base * Math.pow(2, k);
   }
 
-  /* ---------- Boshqaruv (sichqoncha, touch, klaviatura) ---------- */
-  function toX(e) {
-    const r = canvas.getBoundingClientRect();
-    return ((e.clientX - r.left) / r.width) * W;
-  }
-  function toY(e) {
-    const r = canvas.getBoundingClientRect();
-    return ((e.clientY - r.top) / r.height) * H;
+  function prefill() {
+    const n = Math.min(4 + Math.floor((S.level - 1) / 6), 14);
+    const weights = [4, 3, 2];
+    let placed = 0;
+    let guard = 0;
+    while (placed < n && guard < 800) {
+      guard++;
+      const i = rand(CELLS);
+      if (S.grid[i]) continue;
+      const r = Math.random() * 9;
+      const k = r < weights[0] ? 0 : (r < weights[0] + weights[1] ? 1 : 2);
+      const v = S.base * Math.pow(2, k);
+      if (neighbors(i).some((nb) => S.grid[nb] === v)) continue;
+      S.grid[i] = v;
+      placed++;
+    }
   }
 
-  canvas.addEventListener('pointerdown', (e) => {
+  // Saqlangan maydonda yonma-yon bir xil jellylar qolgan bo'lsa (masalan, zanjir
+  // o'rtasida chiqib ketilgan bo'lsa), ularni ball hisoblamasdan birlashtiradi.
+  function normalizeGrid() {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let i = 0; i < CELLS; i++) {
+        const v = S.grid[i];
+        if (!v) continue;
+        const nb = neighbors(i).find((n) => S.grid[n] === v);
+        if (nb !== undefined) {
+          S.grid[nb] = 0;
+          S.grid[i] = v * 2;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  /* ---------- Level boshlash va tiklash ---------- */
+  function resetRuntime() {
+    S.session++;
+    S.busy = false;
+    S.paused = false;
+    S.pending = false;
+    S.maxVal = 0;
+    S.bonus = 0;
+    cancelDrag();
+    setBomb(false);
+  }
+
+  function startLevel(n) {
+    n = clampInt(n, 1, MAX_LEVEL, 1);
+    if (n > save.unlocked) n = save.unlocked;
+
+    resetRuntime();
+    S.level = n;
+    S.base = levelBase(n);
+    S.target = levelTarget(n);
+    S.grid = new Array(CELLS).fill(0);
+    S.score = 0;
+    S.time = 0;
+    S.moves = 0;
+    S.state = 'play';
+
+    prefill();
+    S.cur = spawnValue();
+    S.next = spawnValue();
+
+    save.current = n;
+    persist();
+
+    hideOverlays();
+    renderAll();
+  }
+
+  // Saqlangan o'yinni tiklash. Muvaffaqiyatli bo'lsa true qaytaradi.
+  function restoreGame() {
+    const g = save.game;
+    if (!g || typeof g !== 'object') return false;
+
+    const level = clampInt(g.level, 1, MAX_LEVEL, 0);
+    if (!level || level > save.unlocked) return false;
+    const base = levelBase(level);
+
+    if (!Array.isArray(g.grid) || g.grid.length !== CELLS) return false;
+    for (let i = 0; i < CELLS; i++) {
+      const v = g.grid[i];
+      if (v !== 0 && !validVal(v, base)) return false;
+    }
+    if (!validVal(g.cur, base) || !validVal(g.next, base)) return false;
+
+    resetRuntime();
+    S.level = level;
+    S.base = base;
+    S.target = levelTarget(level);
+    S.grid = g.grid.slice();
+    S.cur = g.cur;
+    S.next = g.next;
+    S.score = Math.max(0, Number(g.score) || 0);
+    S.time = clampInt(g.time, 0, 359999999, 0);
+    S.moves = clampInt(g.moves, 0, 1000000000, 0);
+    S.state = 'play';
+    S.pending = true; // tiklangandan keyin g'alaba/yurish qolmaganini tekshirish uchun
+
+    normalizeGrid();
+    save.current = level;
+    renderAll();
+    return true;
+  }
+
+  /* ---------- Overlaylar ---------- */
+  function showOverlay(id) {
+    cancelDrag();
+    document.querySelectorAll('.overlay').forEach((o) => o.classList.remove('show'));
+    $('#' + id).classList.add('show');
+    if (S.state === 'play') S.paused = true;
+    if (id === 'menuOverlay') updateMenu();
+  }
+
+  function hideOverlays() {
+    document.querySelectorAll('.overlay').forEach((o) => o.classList.remove('show'));
+    if (S.state === 'play' && S.paused) {
+      S.paused = false;
+      if (S.pending) settle();
+    }
+  }
+
+  // Levellar / yordam yopilganda o'yin holatiga qaytish
+  function closeToGame() {
+    if (S.state === 'won') showOverlay('winOverlay');
+    else if (S.state === 'over') showOverlay('overOverlay');
+    else hideOverlays();
+  }
+
+  function updateMenu() {
+    $('#mBest').textContent = fmt(save.best);
+    $('#mCoins').textContent = fmt(save.coins);
+    $('#mUnlocked').textContent = String(save.unlocked);
+    $('#mContinue').textContent = '▶ Davom etish (Level ' + S.level + ')';
+    resetArmed = false;
+    $('#mReset').textContent = 'Progressni tozalash';
+  }
+
+  function pauseGame() {
+    if (S.state !== 'play' || S.paused) return;
+    showOverlay('pauseOverlay');
+  }
+
+  /* ---------- Drag and drop ---------- */
+  function canInteract() {
+    return S.state === 'play' && !S.paused && !S.busy && !drag;
+  }
+
+  function canDrop(d, idx) {
+    if (idx < 0) return false;
+    if (d.type === 'board' && idx === d.idx) return false;
+    const t = S.grid[idx];
+    return t === 0 || t === d.v;
+  }
+
+  function findCell(x, y) {
+    const tol = 4;
+    for (let i = 0; i < CELLS; i++) {
+      const r = cellEls[i].getBoundingClientRect();
+      if (x >= r.left - tol && x <= r.right + tol && y >= r.top - tol && y <= r.bottom + tol) return i;
+    }
+    return -1;
+  }
+
+  function startDrag(e, type, idx) {
+    if (!canInteract()) return;
+    const v = type === 'tray' ? S.cur : S.grid[idx];
+    if (!v) return;
     e.preventDefault();
-    Sound.init();
-    if (state !== 'playing') return;
-    try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* e'tiborsiz */ }
-    pointerDown = true;
-    skipDrop = false;
-    pointerX = toX(e);
-    if (hammerMode) { useHammer(toX(e), toY(e)); skipDrop = true; }
-  });
-  canvas.addEventListener('pointermove', (e) => {
-    if (e.pointerType === 'mouse' || pointerDown) pointerX = toX(e);
-  });
-  const endPointer = () => {
-    if (!pointerDown) return;
-    pointerDown = false;
-    if (skipDrop) { skipDrop = false; return; }
-    if (state === 'playing') drop();
-  };
-  canvas.addEventListener('pointerup', endPointer);
-  canvas.addEventListener('pointercancel', () => { pointerDown = false; skipDrop = false; });
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  window.addEventListener('keydown', (e) => {
-    const k = e.key;
-    if (k === 'p' || k === 'P' || k === 'Escape') {
-      if (hammerMode) setHammer(false);
-      else if (state === 'playing') pause();
-      else if (state === 'paused') resume();
+    const cellRect = cellEls[0].getBoundingClientRect();
+    const size = (cellRect.width || 60) * 0.86;
+
+    const ghost = createJelly(v);
+    ghost.classList.add('ghost');
+    ghost.style.width = size + 'px';
+    ghost.style.height = size + 'px';
+    ghost.style.setProperty('--cell', (size / 0.86) + 'px');
+    document.body.appendChild(ghost);
+
+    const srcEl = type === 'tray'
+      ? trayCurEl.querySelector('.jelly')
+      : cellEls[idx].querySelector('.jelly');
+    if (srcEl) srcEl.classList.add('dragging');
+
+    drag = {
+      pid: e.pointerId,
+      type: type,
+      idx: idx,
+      v: v,
+      ghost: ghost,
+      srcEl: srcEl,
+      size: size,
+      touch: e.pointerType === 'touch',
+      hover: -1,
+      cx: e.clientX,
+      cy: e.clientY
+    };
+
+    moveGhost(e.clientX, e.clientY);
+    window.addEventListener('pointermove', onDragMove, { passive: false });
+    window.addEventListener('pointerup', onDragEnd);
+    window.addEventListener('pointercancel', onDragCancel);
+  }
+
+  function moveGhost(x, y) {
+    const lift = drag.touch ? drag.size * 0.85 : 0;
+    const cy = y - lift;
+    drag.ghost.style.left = x + 'px';
+    drag.ghost.style.top = cy + 'px';
+    drag.cx = x;
+    drag.cy = cy;
+  }
+
+  function clearHover() {
+    if (drag && drag.hover >= 0) cellEls[drag.hover].classList.remove('hot', 'bad');
+    if (drag) drag.hover = -1;
+  }
+
+  function onDragMove(e) {
+    if (!drag || e.pointerId !== drag.pid) return;
+    e.preventDefault();
+    moveGhost(e.clientX, e.clientY);
+    const idx = findCell(drag.cx, drag.cy);
+    if (idx !== drag.hover) {
+      clearHover();
+      drag.hover = idx;
+      const isSelf = drag.type === 'board' && idx === drag.idx;
+      if (idx >= 0 && !isSelf) {
+        cellEls[idx].classList.add(canDrop(drag, idx) ? 'hot' : 'bad');
+      }
+    }
+  }
+
+  function teardownDrag() {
+    window.removeEventListener('pointermove', onDragMove);
+    window.removeEventListener('pointerup', onDragEnd);
+    window.removeEventListener('pointercancel', onDragCancel);
+    if (!drag) return null;
+    clearHover();
+    if (drag.ghost.parentNode) drag.ghost.parentNode.removeChild(drag.ghost);
+    if (drag.srcEl) drag.srcEl.classList.remove('dragging');
+    const d = drag;
+    drag = null;
+    return d;
+  }
+
+  function onDragEnd(e) {
+    if (!drag || e.pointerId !== drag.pid) return;
+    const idx = findCell(drag.cx, drag.cy);
+    const d = teardownDrag();
+    if (!d) return;
+    if (idx < 0) return;
+    if (d.type === 'board' && idx === d.idx) return;
+    if (canDrop(d, idx)) {
+      applyMove(d, idx);
+    } else {
+      sfx('error');
+      const j = cellEls[idx].querySelector('.jelly');
+      if (j) playAnim(j, 'shake');
+    }
+  }
+
+  function onDragCancel(e) {
+    if (!drag || e.pointerId !== drag.pid) return;
+    teardownDrag();
+  }
+
+  function cancelDrag() {
+    if (drag) teardownDrag();
+  }
+
+  /* ---------- Yurish va birlashtirish ---------- */
+  function advanceTray() {
+    S.cur = S.next;
+    S.next = spawnValue();
+    renderTray();
+  }
+
+  function onMerge(idx, newV, step) {
+    const pts = Math.round((newV / S.base) * 10);
+    S.score += pts;
+    save.coins += 1;
+    save.merges += 1;
+    if (S.score > save.best) save.best = S.score;
+    floatText(idx, '+' + fmt(pts));
+    burst(idx, hueOf(newV));
+    sfx('merge', step);
+    vibrate(12);
+    renderHUD();
+    persist(); // har bir birlashuvdan keyin saqlanadi
+  }
+
+  function chain(idx, step, sess, done) {
+    if (sess !== S.session) return;
+    const v = S.grid[idx];
+    const nb = v ? neighbors(idx).find((n) => S.grid[n] === v) : undefined;
+    if (nb === undefined) {
+      done();
       return;
     }
-    if (state !== 'playing') return;
-    if (k === 'ArrowLeft' || k === 'a' || k === 'A') pointerX = clamp(pointerX - 14, 0, W);
-    else if (k === 'ArrowRight' || k === 'd' || k === 'D') pointerX = clamp(pointerX + 14, 0, W);
-    else if (k === ' ' || k === 'ArrowDown' || k === 'Enter') { e.preventDefault(); Sound.init(); drop(); }
-  });
-
-  els.bHammer.addEventListener('click', onHammerButton);
-  els.bMagic.addEventListener('click', useMagic);
-  els.bShake.addEventListener('click', useShake);
-
-  $('menuBtn').addEventListener('click', () => { Sound.init(); Sound.click(); pause(); });
-  $('resumeBtn').addEventListener('click', () => { Sound.click(); resume(); });
-  $('restartBtn').addEventListener('click', () => { Sound.click(); restart(); });
-  $('againBtn').addEventListener('click', () => { Sound.click(); restart(); });
-  els.reviveBtn.addEventListener('click', revive);
-  els.soundBtn.addEventListener('click', () => {
-    Sound.on = !Sound.on;
-    Sound.init();
-    updateSoundUI();
-    Sound.click();
-    save();
-  });
-  function updateSoundUI() {
-    els.soundBtn.textContent = 'Ovoz: ' + (Sound.on ? 'yoqilgan 🔊' : "o'chirilgan 🔇");
+    S.grid[nb] = 0;
+    S.grid[idx] = v * 2;
+    onMerge(idx, v * 2, step);
+    renderBoard({ pop: [idx] });
+    setTimeout(() => chain(idx, step + 1, sess, done), CHAIN_DELAY);
   }
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { pause(); save(); }
-  });
-  window.addEventListener('pagehide', save);
-  window.addEventListener('resize', resize);
-  window.addEventListener('orientationchange', () => setTimeout(resize, 200));
-  if (window.ResizeObserver) new ResizeObserver(resize).observe($('board'));
+  function applyMove(d, idx) {
+    const sess = S.session;
+    const fromTray = d.type === 'tray';
+    S.busy = true;
+    if (fromTray) S.moves++;
+
+    const finish = () => {
+      if (sess !== S.session) return;
+      S.busy = false;
+      persist();
+      settle();
+    };
+
+    if (fromTray) advanceTray();
+
+    if (S.grid[idx] === 0) {
+      S.grid[idx] = d.v;
+      if (!fromTray) S.grid[d.idx] = 0;
+      sfx('drop');
+      renderBoard();
+      persist(); // yurishdan keyin darhol saqlanadi
+      chain(idx, 0, sess, finish);
+    } else {
+      if (!fromTray) S.grid[d.idx] = 0;
+      S.grid[idx] = d.v * 2;
+      onMerge(idx, S.grid[idx], 0);
+      renderBoard({ pop: [idx] });
+      setTimeout(() => chain(idx, 1, sess, finish), CHAIN_DELAY);
+    }
+  }
+
+  /* ---------- G'alaba / mag'lubiyat tekshiruvi ---------- */
+  function isStuck() {
+    if (S.grid.some((v) => v === 0)) return false;
+    if (S.grid.indexOf(S.cur) !== -1) return false;
+    const seen = new Set();
+    for (const v of S.grid) {
+      if (seen.has(v)) return false;
+      seen.add(v);
+    }
+    return true;
+  }
+
+  // Level tugaganda: tanga bonusi, keyingi levelni ochish va saqlash
+  function completeLevel() {
+    S.bonus = 10 + S.level;
+    save.coins += S.bonus;
+    if (S.score > save.best) save.best = S.score;
+    if (S.level >= save.unlocked && S.level < MAX_LEVEL) save.unlocked = S.level + 1;
+    save.current = Math.min(MAX_LEVEL, S.level + 1);
+    persist(); // S.state === 'won' bo'lgani uchun game surati tozalanadi
+    renderHUD();
+  }
+
+  function settle() {
+    if (S.paused) {
+      S.pending = true;
+      return;
+    }
+    S.pending = false;
+    if (S.state !== 'play') return;
+
+    S.maxVal = Math.max.apply(null, S.grid);
+    renderHUD();
+    const sess = S.session;
+
+    if (S.maxVal >= S.target) {
+      S.state = 'won';
+      completeLevel();
+      setTimeout(() => {
+        if (sess === S.session) showWin();
+      }, 480);
+      return;
+    }
+
+    if (isStuck()) {
+      const canRescue = save.coins >= BOMB_COST ||
+        (save.coins >= SWAP_COST && S.grid.indexOf(S.next) !== -1);
+      if (canRescue) {
+        toast('Yurish qolmadi! Kuchaytirgichdan foydalaning 💥');
+      } else {
+        S.state = 'over';
+        persist();
+        setTimeout(() => {
+          if (sess === S.session) showOver();
+        }, 550);
+      }
+    }
+  }
+
+  function showWin() {
+    const last = S.level >= MAX_LEVEL;
+    $('#wTitle').textContent = last ? '🏆 Siz g\'olibsiz!' : '🎉 Level tugadi!';
+    $('#wText').textContent = last
+      ? 'Barcha 1000 ta levelni tugatdingiz. Tabriklaymiz!'
+      : 'Level ' + S.level + ' bajarildi. Level ' + (S.level + 1) + ' ochildi!';
+    $('#wScore').textContent = fmt(S.score);
+    $('#wTime').textContent = fmtTime(S.time);
+    $('#wMoves').textContent = String(S.moves);
+    $('#wCoins').textContent = '+' + fmt(S.bonus);
+    $('#wNext').style.display = last ? 'none' : '';
+
+    showOverlay('winOverlay');
+    sfx('win');
+    vibrate(60);
+    confetti();
+  }
+
+  function showOver() {
+    if (S.score > save.best) save.best = S.score;
+    persist();
+    $('#oScore').textContent = fmt(S.score);
+    $('#oBest').textContent = fmt(save.best);
+    showOverlay('overOverlay');
+    sfx('over');
+    vibrate(120);
+  }
+
+  /* ---------- Kuchaytirgichlar ---------- */
+  function setBomb(on) {
+    S.bomb = on;
+    boardEl.classList.toggle('bomb', on);
+    $('#btnBomb').classList.toggle('active', on);
+  }
+
+  function toggleBomb() {
+    if (S.state !== 'play' || S.paused) return;
+    if (S.bomb) {
+      setBomb(false);
+      return;
+    }
+    if (S.busy || drag) return;
+    if (save.coins < BOMB_COST) {
+      toast('Tanga yetarli emas (' + BOMB_COST + '🪙 kerak)');
+      sfx('error');
+      return;
+    }
+    setBomb(true);
+    toast('O\'chirmoqchi bo\'lgan jellyni bosing');
+  }
+
+  function useBomb(idx) {
+    if (!S.grid[idx]) return;
+    save.coins -= BOMB_COST;
+    burst(idx, hueOf(S.grid[idx]));
+    S.grid[idx] = 0;
+    setBomb(false);
+    renderBoard();
+    renderHUD();
+    sfx('bomb');
+    vibrate(30);
+    persist();
+    settle();
+  }
+
+  function swapJelly() {
+    if (!canInteract()) return;
+    if (S.cur === S.next) {
+      toast('Keyingi jelly ham xuddi shunday');
+      return;
+    }
+    if (save.coins < SWAP_COST) {
+      toast('Tanga yetarli emas (' + SWAP_COST + '🪙 kerak)');
+      sfx('error');
+      return;
+    }
+    save.coins -= SWAP_COST;
+    const t = S.cur;
+    S.cur = S.next;
+    S.next = t;
+    renderTray();
+    renderHUD();
+    sfx('drop');
+    persist();
+    settle();
+  }
+
+  /* ---------- Levellar oynasi ---------- */
+  function renderLevels() {
+    const pages = Math.ceil(MAX_LEVEL / PAGE_SIZE);
+    lvPage = Math.min(pages - 1, Math.max(0, lvPage));
+    const start = lvPage * PAGE_SIZE + 1;
+    const end = Math.min(MAX_LEVEL, start + PAGE_SIZE - 1);
+    const grid = $('#lvGrid');
+    grid.innerHTML = '';
+
+    for (let l = start; l <= end; l++) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'lv';
+      const locked = l > save.unlocked;
+      if (locked) {
+        b.classList.add('locked');
+        b.disabled = true;
+      } else if (l < save.unlocked) {
+        b.classList.add('done');
+      } else {
+        b.classList.add('current');
+      }
+      if (l === S.level) b.classList.add('playing');
+      b.innerHTML = '<b>' + l + '</b><small>' + (locked ? '🔒' : fmt(levelTarget(l))) + '</small>';
+      if (!locked) b.addEventListener('click', () => startLevel(l));
+      grid.appendChild(b);
+    }
+
+    $('#lvPage').textContent = start + '–' + end + ' / ' + MAX_LEVEL;
+    $('#lvPrev').disabled = lvPage <= 0;
+    $('#lvNext').disabled = lvPage >= pages - 1;
+  }
+
+  function openLevels() {
+    lvPage = Math.floor((Math.min(save.unlocked, MAX_LEVEL) - 1) / PAGE_SIZE);
+    renderLevels();
+    showOverlay('levelsOverlay');
+  }
+
+  /* ---------- Menyu amallari ---------- */
+  function continueGame() {
+    if (S.state === 'play') {
+      hideOverlays();
+    } else if (S.state === 'won') {
+      startLevel(Math.min(save.unlocked, MAX_LEVEL));
+    } else {
+      startLevel(S.level);
+    }
+  }
+
+  function resetProgress() {
+    if (!resetArmed) {
+      resetArmed = true;
+      $('#mReset').textContent = 'Aniq tozalaysizmi? Yana bosing';
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => {
+        resetArmed = false;
+        $('#mReset').textContent = 'Progressni tozalash';
+      }, 3500);
+      return;
+    }
+    resetArmed = false;
+    clearTimeout(resetTimer);
+    const keepSound = save.sound;
+    save = defaultSave();
+    save.sound = keepSound;
+    startLevel(1);
+    showOverlay('menuOverlay');
+    toast('Progress tozalandi');
+  }
+
+  function toggleSound() {
+    save.sound = !save.sound;
+    persist();
+    renderHUD();
+    toast(save.sound ? 'Ovoz yoqildi' : 'Ovoz o\'chirildi');
+    if (save.sound) sfx('drop');
+  }
+
+  /* ---------- Hodisalarni ulash ---------- */
+  function bind() {
+    // O'yin maydonidagi jellylar
+    boardEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const j = e.target.closest('.jelly');
+      if (!j) return;
+      const idx = Number(j.parentElement.dataset.i);
+      if (S.state !== 'play' || S.paused || S.busy || drag) return;
+      if (S.bomb) {
+        e.preventDefault();
+        useBomb(idx);
+        return;
+      }
+      startDrag(e, 'board', idx);
+    });
+
+    // Pastdagi joriy jelly
+    trayCurEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (S.bomb) setBomb(false);
+      startDrag(e, 'tray', -1);
+    });
+
+    // Pastki panel
+    $('#btnMenu').addEventListener('click', () => showOverlay('menuOverlay'));
+    $('#btnLevels').addEventListener('click', openLevels);
+    $('#btnPause').addEventListener('click', pauseGame);
+    $('#btnRestart').addEventListener('click', () => startLevel(S.level));
+    $('#btnSound').addEventListener('click', toggleSound);
+    $('#btnHelp').addEventListener('click', () => showOverlay('helpOverlay'));
+
+    // Kuchaytirgichlar
+    $('#btnSwap').addEventListener('click', swapJelly);
+    $('#btnBomb').addEventListener('click', toggleBomb);
+
+    // Menyu
+    $('#mContinue').addEventListener('click', continueGame);
+    $('#mLevels').addEventListener('click', openLevels);
+    $('#mHelp').addEventListener('click', () => showOverlay('helpOverlay'));
+    $('#mReset').addEventListener('click', resetProgress);
+
+    // Pauza
+    $('#pResume').addEventListener('click', hideOverlays);
+    $('#pRestart').addEventListener('click', () => startLevel(S.level));
+    $('#pLevels').addEventListener('click', openLevels);
+    $('#pMenu').addEventListener('click', () => showOverlay('menuOverlay'));
+
+    // G'alaba
+    $('#wNext').addEventListener('click', () => startLevel(S.level + 1));
+    $('#wReplay').addEventListener('click', () => startLevel(S.level));
+    $('#wMenu').addEventListener('click', () => showOverlay('menuOverlay'));
+
+    // Game over
+    $('#oRetry').addEventListener('click', () => startLevel(S.level));
+    $('#oLevels').addEventListener('click', openLevels);
+    $('#oMenu').addEventListener('click', () => showOverlay('menuOverlay'));
+
+    // Levellar
+    $('#lvPrev').addEventListener('click', () => { lvPage--; renderLevels(); });
+    $('#lvNext').addEventListener('click', () => { lvPage++; renderLevels(); });
+    $('#lvCurrent').addEventListener('click', () => startLevel(save.unlocked));
+    $('#lvClose').addEventListener('click', closeToGame);
+
+    // Yordam
+    $('#hClose').addEventListener('click', closeToGame);
+
+    // Klaviatura
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'p' || e.key === 'P' || e.key === 'Escape') {
+        if (S.state === 'play' && !S.paused) pauseGame();
+        else if (S.state === 'play' && S.paused) hideOverlays();
+      } else if (e.key === 'r' || e.key === 'R') {
+        if (S.state !== 'idle') startLevel(S.level);
+      }
+    });
+
+    // Sahifa yashirilganda avtomatik pauza va saqlash
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (S.state === 'play' && !S.paused) pauseGame();
+        persist();
+      }
+    });
+
+    // Kontekst menyuni o'chirish (uzoq bosishda chiqmasligi uchun)
+    document.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // Brauzer yangilanganda yoki yopilganda saqlash
+    window.addEventListener('pagehide', persist);
+    window.addEventListener('beforeunload', persist);
+
+    // Ekran balandligi (mobil brauzerlar uchun)
+    const setH = () => {
+      document.documentElement.style.setProperty('--appH', window.innerHeight + 'px');
+    };
+    window.addEventListener('resize', setH);
+    window.addEventListener('orientationchange', setH);
+    setH();
+  }
+
+  /* ---------- Vaqt hisoblagich va avtomatik saqlash ---------- */
+  setInterval(() => {
+    if (S.state === 'play' && !S.paused) {
+      S.time++;
+      renderTime();
+      if (S.time % AUTOSAVE_EVERY === 0) persist();
+    }
+  }, 1000);
 
   /* ---------- Ishga tushirish ---------- */
-  let last = performance.now();
-  function loop(now) {
-    const dt = Math.min(0.033, Math.max(0, (now - last) / 1000));
-    last = now;
-    if (state === 'playing') update(dt);
-    else if (state === 'over') updateFx(dt);
-    updateHUD(dt);
-    render();
-    requestAnimationFrame(loop);
+  function init() {
+    buildBoard();
+    bind();
+    // Oxirgi o'ynalayotgan o'yinni (maydon, ball, vaqt va h.k.) tiklash.
+    // Tiklab bo'lmasa — oxirgi o'ynalgan leveldan yangi o'yin boshlanadi.
+    if (!restoreGame()) {
+      startLevel(clampInt(save.current, 1, save.unlocked, save.unlocked));
+    }
+    persist();
+    showOverlay('menuOverlay');
   }
 
-  resize();
-  updateSoundUI();
-  restart();
-  requestAnimationFrame((t) => { last = t; loop(t); });
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(resize);
+  init();
 })();
